@@ -31,6 +31,12 @@ from src.utils.common import (
 from src.input.GameWindowCapturor import GameWindowCapturor
 from src.engine.HealthMonitor import HealthMonitor
 
+# 测谎报警模块（复用其 play_alarm 播放掉落报警声）
+try:
+    import warning as _warning_module
+except ImportError:
+    _warning_module = None
+
 
 class MonsterDetector:
     """
@@ -103,6 +109,10 @@ class MonsterDetector:
         self.is_on_ladder = False
         self._route_miss_frames = 0  # consecutive frames with no nearby route color
         self._route_switch_lock_until = 0.0  # goal 切换后短暂禁止 auto-select，防止切回含 goal 的路线
+
+        # 掉落检测（is_attack_in_area 模式下，绿点 y 突然大幅下降 → 报警）
+        self._area_last_y = None
+        self._area_fall_alarm_at = 0.0
 
         # Stuck recovery (walk left when the character hasn't moved for a while)
         self._stuck_last_pos = None
@@ -1937,6 +1947,14 @@ class MonsterDetector:
             )
         return facing
 
+    def _play_fall_alarm(self):
+        """播放掉落报警声（复用测谎报警的 warning.mp3）。"""
+        if _warning_module is not None:
+            try:
+                _warning_module.play_alarm()
+            except Exception as e:
+                logger.warning(f"[Area] 播放报警声失败: {e}")
+
     def _reset_hunt_search_state(self):
         """Reset no-monster search state once a target is found."""
         self._hunt_no_monster_frames = 0
@@ -2629,6 +2647,19 @@ class MonsterDetector:
                                 action = "none"
                                 if self.frame_count % 30 == 0:
                                     logger.info("[Boundary] 碰右黄线，停止攻击并向左走回黄线内")
+
+            # 掉落检测：is_attack_in_area 开启时，绿点 y 突然大幅下降（掉落平台）→ 报警
+            if (self.cfg.get("attack_in_area", {}).get("is_attack_in_area", False)
+                    and self.loc_player_minimap is not None):
+                cur_y = self.loc_player_minimap[1]
+                if self._area_last_y is not None:
+                    drop = cur_y - self._area_last_y
+                    fall_px = float(self.cfg.get("attack_in_area", {}).get("fall_detect_px", 15))
+                    if drop > fall_px and time.time() - self._area_fall_alarm_at > 3.0:
+                        logger.warning(f"[Area] 检测到掉落！y {self._area_last_y:.0f} → {cur_y:.0f}（drop={drop:.0f}）")
+                        self._play_fall_alarm()
+                        self._area_fall_alarm_at = time.time()
+                self._area_last_y = cur_y
 
             # 攻击区域限制（最高优先级，仅 hunt 模式）：is_attack_in_area 打开时，绿点越出矩形立即走回区域内。
             area_cfg = self.cfg.get("attack_in_area", {})

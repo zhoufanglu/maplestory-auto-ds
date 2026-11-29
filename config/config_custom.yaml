@@ -3,7 +3,7 @@ bot:
   template: "character/fashi_lv_se.png"   # 角色外观模板（定位用）
   auto_buff: true                  # 自动加 buff 开关 true=开 false=关
   attack: "directional"
-  map: "hou_zi_3" #duoluozhuyi dong_bu_yan_shan_V hou_zi_3
+  map: "si_wang_1" #duoluozhuyi dong_bu_yan_shan_V hou_zi_3 si_wang_1
   enable_route: false
   warning: true               # 测谎报警开关 true=开 false=关
 
@@ -81,7 +81,7 @@ monster_detect:
 
 directional_attack:
   attack_in_place: false            # 原地攻击：不移动持续攻击（刷固定点用）
-  range_x: 300                     # 水平攻击范围（像素）——左右距离，调大打得远
+  range_x: 270                     # 水平攻击范围（像素）——左右距离，调大打得远
   range_y: 40                      # 垂直攻击范围（像素）——上下距离
   face_tap_duration: 0.3           # 转身点按时长（秒），太短游戏识别不到会打反方向
   face_deadzone_px: 50             # 怪物离玩家多近就停步攻击（像素），朝怪物走时用到
@@ -99,7 +99,7 @@ directional_attack:
   search_max_offset_px: 10000          # 单边最远走600px（翻倍）
   search_stall_frames: 0             # 0=关闭stall检测（无路线时小地图动太慢会误判卡住）
   search_stall_min_delta_px: 0       # 同上，关掉。范围全靠 search_flip_frames 控制
-  search_random_jump_chance: 0.03   # 找怪时随机跳跃概率（每帧），0=关闭
+  search_random_jump_chance: 0   # 找怪时随机跳跃概率（每帧），0=关闭
   search_random_jump_cd: 45         # 跳跃冷却帧数，避免连跳
 
 route:
@@ -141,5 +141,5 @@ health_monitor:
   warmup_reads: 15              # 启动后前N次有效读数不喝药（防止首帧未渲染误判0%）
 
 ui_coords:
-  ui_y_start: 200                     # 角色定位识别范围上边界（Y），0=从屏幕顶部开始
+  ui_y_start: 400                     # 角色定位识别范围上边界（Y），0=从屏幕顶部开始
   ui_y_end: 880                     # 角色定位识别范围下边界（Y），此值以下不识别
