@@ -170,6 +170,9 @@ def main():
                 try:
                     if warning_module.check_for_warning():
                         logger.warning("[Warning] 检测到测谎报警弹窗！请及时处理！")
+                    # 检测成功弹窗，播放警告声音 + 5秒后按Esc
+                    if warning_module.check_success():
+                        logger.info("[Success] 检测到成功弹窗，已播放声音并尝试按 Esc")
                 except Exception as e:
                     logger.debug(f"[Warning] 检测异常: {e}")
                 time.sleep(warning_interval)
