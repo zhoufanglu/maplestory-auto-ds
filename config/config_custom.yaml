@@ -1,6 +1,6 @@
 bot:
   mode: "detect" # detect = 只检测不攻击, hunt = 路线挂机
-  template: "character/fashi_lv_se.png"   # 角色外观模板（定位用）
+  template: "character/lan_quan.png"   # 角色外观模板（定位用）
   position_type: ["ap", "title"] # ap title
   auto_buff: true                  # 自动加 buff 开关 true=开 false=关
   attack: "directional"
