@@ -7,6 +7,8 @@ bot:
   map: "si_wang_1" #duoluozhuyi dong_bu_yan_shan_V hou_zi_3 si_wang_1
   enable_route: false
   warning: true               # 测谎报警开关 true=开 false=关
+  is_pickup: false            # 自动拾取开关 true=开 false=关（优先于 pickup.enable）
+  is_auto_hp_mp: true          # 自动加血加蓝开关 true=开 false=关（优先于 add_hp / add_mp.enable）
 
 system:
   fps_limit_main: 30
@@ -23,7 +25,7 @@ key:
   jump_hold_up_seconds2: 2.0   # 按跳跃键时同时按住 up 的时长（秒），抓绳用；0=关闭
   
 pickup:
-  enable: true                # 移动时自动拾取
+  enable: true                # 移动时自动拾取（旧开关；bot.is_pickup 配置后以它为准）
   cooldown: 0.3               # 拾取按键间隔（秒）
 
 buff_skill:
@@ -54,6 +56,7 @@ title:
   white_lower: 185             # white_mask 模式备用参数
   white_upper: 255
   blur_kernel: 3
+  blur_cache_frames: 2          # 称号匹配画面模糊结果缓存帧数（0=每帧重算）
 
 appearance:
   enable: true                    # 用角色外观(fashi.png)辅助定位，防称号丢失/冲突
@@ -69,6 +72,8 @@ minimap:
   player_tolerance: 8            # 颜色容差起始值（会自动扩大到+30）
   player_max_jump_px: 30         # 新检测点离上次位置超过此距离就不更新（防跳到传送门等静止标记）
   dot_stuck_seconds: 3.0         # 绿点超过多少秒没动就重置重新定位（0=关闭）
+  detect_cache_frames: 5         # 小地图自动检测结果缓存帧数（窗口位置固定，降频省 CPU；0=关闭）
+  global_position_interval: 2    # 全局定位（小地图匹配大地图）每 N 帧执行一次，0/1=每帧
 
 monster_detect:
   # 怪物列表(monsters)与各图 diff_thres/scales 在 config/map_config.yaml，按 bot.map 自动加载
