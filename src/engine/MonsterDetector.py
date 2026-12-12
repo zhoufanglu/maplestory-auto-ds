@@ -14,6 +14,7 @@ Core features:
 """
 import time
 import glob
+import math
 import os
 import threading
 import traceback
@@ -177,6 +178,7 @@ class MonsterDetector:
         self._mm_drag_end = None        # display-space (x, y)
         self._mm_hover = None           # display-space (x, y) — for the magnifier
         self._manual_minimap_rect = None   # full-frame (x, y, w, h)
+        self._saved_mouse_speed = None  # 选框模式下的指针速度备份
 
         # Timers
         self.t_last_frame = time.time()
@@ -456,10 +458,15 @@ class MonsterDetector:
             # Precompute grayscale and contour masks once per ROI
             img_roi_gray = None
             img_roi_contour = None
+            spread_map = None
             if mode == "grayscale":
                 img_roi_gray = cv2.cvtColor(img_roi_ds, cv2.COLOR_BGR2GRAY)
             elif mode == "contour_only":
                 img_roi_contour = np.all(img_roi_ds == [0, 0, 0], axis=2).astype(np.uint8) * 255
+            # 颜色纯度图（max-min 通道差），供候选项批量过滤（替代逐项 Python 取像素）
+            if mode != "contour_only":
+                spread_map = (img_roi_ds.max(axis=2).astype(np.float32)
+                              - img_roi_ds.min(axis=2).astype(np.float32))
 
             for monster_name, monster_imgs in self.monsters_info.items():
                 for idx, (img_monster, mask_monster, img_monster_gray, contour_mask) in enumerate(monster_imgs):
@@ -487,6 +494,7 @@ class MonsterDetector:
                         img_monster_gray=img_monster_gray,
                         contour_mask=contour_mask,
                         img_index=idx,
+                        spread_map=spread_map,
                     )
                     monsters.extend(found)
         else:
@@ -538,6 +546,7 @@ class MonsterDetector:
         img_monster_gray: np.ndarray = None,
         contour_mask: np.ndarray = None,
         img_index: int = 0,
+        spread_map: np.ndarray = None,
     ) -> list:
         """
         Match a single monster template against an ROI.
@@ -576,6 +585,12 @@ class MonsterDetector:
             )
         else:
             img_roi_contour_blur = None
+
+        # 颜色纯度阈值（每个怪物可单独配置，这里只取一次）
+        min_spread = float(m_cfg.get(
+            "min_color_spread",
+            self.cfg["monster_detect"].get("min_color_spread", 30)
+        ))
 
         for scale in scales:
             cache_key = (monster_name, img_index, scale)
@@ -619,6 +634,21 @@ class MonsterDetector:
             if th > roi_h or tw > roi_w:
                 continue
 
+            # 颜色纯度过滤：整块 ROI 与 mask 做一次相关，得到每个位置的
+            # mask 内 spread 均值，替代逐候选的 Python 取像素循环。
+            use_spread_guard = (spread_map is not None and msk is not None
+                                and min_spread > 0 and mode != "contour_only")
+            spread_sum = None
+            mask_area = 0.0
+            if use_spread_guard:
+                kernel = msk.astype(np.float32)
+                mask_area = float(kernel.sum())
+                if mask_area > 0:
+                    try:
+                        spread_sum = cv2.matchTemplate(spread_map, kernel, cv2.TM_CCORR)
+                    except cv2.error:
+                        spread_sum = None
+
             try:
                 if mode == "contour_only":
                     if img_roi_contour_blur is None or tmpl_contour is None:
@@ -652,19 +682,19 @@ class MonsterDetector:
 
             # Collect matches below threshold
             match_locations = np.where(res <= diff_thres)
-            min_spread = float(m_cfg.get(
-                "min_color_spread",
-                self.cfg["monster_detect"].get("min_color_spread", 30)
-            ))
             count = 0
             for pt in zip(*match_locations[::-1]):
                 if count >= 50:
                     break
                 # Color guard: reject neutral gray/white patches (clouds, sky)
-                if msk is not None and min_spread > 0 and mode != "contour_only":
-                    patch = img_roi[pt[1]:pt[1] + th, pt[0]:pt[0] + tw]
-                    if self._color_spread(patch, msk) < min_spread:
-                        continue
+                if use_spread_guard:
+                    if spread_sum is not None and mask_area > 0:
+                        if spread_sum[pt[1], pt[0]] / mask_area < min_spread:
+                            continue
+                    else:
+                        patch = img_roi[pt[1]:pt[1] + th, pt[0]:pt[0] + tw]
+                        if self._color_spread(patch, msk) < min_spread:
+                            continue
                 # Convert coordinates back to original frame resolution
                 orig_x = int(pt[0] * scale_x) + x0
                 orig_y = int(pt[1] * scale_y) + y0
@@ -838,6 +868,50 @@ class MonsterDetector:
         cv2.ellipse(mask, (cx, cy), (rx, ry), 0, 0, 360, 255, -1)
         return mask
 
+    def _get_ui_rect(self):
+        """识别区域（ui_coords 百分比制）→ 像素矩形 (x0, y0, x1, y1)。
+
+        配置示例（相对画面宽高的百分比，支持 "20%" / 0.2 / 20 三种写法）：
+            ui_coords:
+              top: "20%"
+              right: "20%"
+              left: "20%"
+              bottom: "20%"
+        只识别该矩形内的角色；配置无效时返回整帧。
+        """
+        if self.img_frame is None:
+            return 0, 0, 0, 0
+        fh, fw = self.img_frame.shape[:2]
+        cfg = self.cfg.get("ui_coords", {}) or {}
+
+        def _pct(key):
+            raw = cfg.get(key, 0)
+            try:
+                if isinstance(raw, str):
+                    txt = raw.strip()
+                    if txt.endswith('%'):
+                        return float(txt[:-1]) / 100.0
+                    value = float(txt)
+                else:
+                    value = float(raw)
+            except (TypeError, ValueError):
+                return 0.0
+            # >1 视为百分数（如 20），<=1 视为比例（如 0.2）
+            return value / 100.0 if value > 1.0 else value
+
+        left = _pct('left')
+        right = _pct('right')
+        top = _pct('top')
+        bottom = _pct('bottom')
+        # 每边限制在 [0, 0.49]，防止配置写错把区域压没
+        left, right = min(max(left, 0.0), 0.49), min(max(right, 0.0), 0.49)
+        top, bottom = min(max(top, 0.0), 0.49), min(max(bottom, 0.0), 0.49)
+        x0, x1 = int(fw * left), int(fw * (1.0 - right))
+        y0, y1 = int(fh * top), int(fh * (1.0 - bottom))
+        if x1 <= x0 or y1 <= y0:
+            return 0, 0, fw, fh
+        return x0, y0, x1, y1
+
     def _detect_player_by_appearance(self):
         """
         Locate the player by matching the character appearance template.
@@ -879,14 +953,11 @@ class MonsterDetector:
             anchor = (fw // 2, fh // 2)
             radius = center_radius
 
-        ui_y_start = int(self.cfg.get("ui_coords", {}).get("ui_y_start", 0))
-        ui_y_end = int(self.cfg.get("ui_coords", {}).get("ui_y_end", 0))
-        x0 = max(0, anchor[0] - radius)
-        y0 = max(0, anchor[1] - radius, ui_y_start)
-        x1 = min(fw, anchor[0] + radius + tw)
-        y1 = min(fh, anchor[1] + radius + th)
-        if ui_y_end > 0:
-            y1 = min(y1, ui_y_end)
+        ui_x0, ui_y0, ui_x1, ui_y1 = self._get_ui_rect()
+        x0 = max(0, anchor[0] - radius, ui_x0)
+        y0 = max(0, anchor[1] - radius, ui_y0)
+        x1 = min(fw, anchor[0] + radius + tw, ui_x1)
+        y1 = min(fh, anchor[1] + radius + th, ui_y1)
         if x1 - x0 < tw or y1 - y0 < th:
             return None, None
         roi = self.img_frame[y0:y1, x0:x1]
@@ -894,6 +965,7 @@ class MonsterDetector:
         best = None
         for tmpl_i, mask_i in ((tmpl, mask), (cv2.flip(tmpl, 1), cv2.flip(mask, 1))):
             res = cv2.matchTemplate(roi, tmpl_i, cv2.TM_CCORR_NORMED, mask=mask_i)
+            res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
             if best is None or max_val > best["score"]:
                 best = {"score": float(max_val), "loc": (max_loc[0] + x0, max_loc[1] + y0)}
@@ -907,8 +979,9 @@ class MonsterDetector:
         self.appearance_score = float(best["score"])
 
         # 纯分数阈值：>= match_threshold 用外观定位，< 用称号。
+        # 非有限分数（inf/nan，CCORR_NORMED 除零产生）一律视为匹配失败，回退称号。
         score_threshold = float(cfg.get("match_threshold", 0.85))
-        if best["score"] < score_threshold:
+        if not math.isfinite(best["score"]) or best["score"] < score_threshold:
             self.appearance_result = None
             return None, None
 
@@ -1156,39 +1229,75 @@ class MonsterDetector:
 
         had_lock = self.loc_title is not None
 
-        def _prepare_title_match_images():
+        blur_cache_frames = max(0, int(title_cfg.get("blur_cache_frames", 2)))
+
+        # 识别区域裁剪：只处理 ui_coords 深黄框内的画面（模板匹配计算量与面积成正比）。
+        full_h, full_w = self.img_frame_gray.shape[:2]
+        ui_x0, ui_y0, ui_x1, ui_y1 = self._get_ui_rect()
+        # 框太小（放不下模板）时退回整帧，避免识别直接失效
+        if ui_x1 - ui_x0 < self.img_title_gray.shape[1] + 2 or ui_y1 - ui_y0 < self.img_title_gray.shape[0] + 2:
+            ui_x0, ui_y0, ui_x1, ui_y1 = 0, 0, full_w, full_h
+
+        # 模板处理结果缓存（模式/模糊参数不变时只算一次）
+        tpl_cache_key = (mode, blur_k, lower_white, upper_white)
+        tpl_cached = getattr(self, "_title_tpl_cache", None)
+        if tpl_cached is None or tpl_cached[0] != tpl_cache_key:
             if mode == "grayscale":
                 img_pat = self.img_title_gray
-                img_roi = self.img_frame_gray
-                if blur_k > 1:
-                    img_pat = cv2.GaussianBlur(img_pat, (blur_k, blur_k), 0)
-                    img_roi = cv2.GaussianBlur(img_roi, (blur_k, blur_k), 0)
-                return img_roi, img_pat
-
-            # white_mask mode (legacy default)
-            img_pat = cv2.inRange(self.img_title_gray, lower_white, upper_white)
-            img_roi = cv2.inRange(self.img_frame_gray, lower_white, upper_white)
+            else:
+                img_pat = cv2.inRange(self.img_title_gray, lower_white, upper_white)
             if blur_k > 1:
                 img_pat = cv2.GaussianBlur(img_pat, (blur_k, blur_k), 0)
+            self._title_tpl_cache = (tpl_cache_key, img_pat)
+        else:
+            img_pat = tpl_cached[1]
+
+        def _prepare_title_match_images():
+            """返回 (裁剪后的待匹配画面, 模板)。模糊结果按 N 帧缓存复用。"""
+            cache = getattr(self, "_title_blur_cache", None)
+            if (cache is not None
+                    and cache["key"] == tpl_cache_key
+                    and cache["box"] == (ui_x0, ui_y0, ui_x1, ui_y1)
+                    and blur_cache_frames > 0
+                    and self.frame_count - cache["frame"] <= blur_cache_frames):
+                return cache["img"], img_pat
+
+            img_roi = self.img_frame_gray[ui_y0:ui_y1, ui_x0:ui_x1]
+            if mode != "grayscale":
+                img_roi = cv2.inRange(img_roi, lower_white, upper_white)
+            if blur_k > 1:
                 img_roi = cv2.GaussianBlur(img_roi, (blur_k, blur_k), 0)
+            self._title_blur_cache = {
+                "key": tpl_cache_key,
+                "box": (ui_x0, ui_y0, ui_x1, ui_y1),
+                "frame": self.frame_count,
+                "img": img_roi,
+            }
             return img_roi, img_pat
 
         def _biased_sqdiff_match(img_roi, img_pat, anchor, radius=None, bias_weight=0.08):
-            """Pick among top-K SQDIFF matches using a distance-to-anchor bias."""
+            """Pick among top-K SQDIFF matches using a distance-to-anchor bias.
+
+            输入画面是 ui 框裁剪后的区域；anchor 为整帧坐标，
+            内部换算到裁剪坐标搜索，返回时再换算回整帧坐标。
+            """
             h_img, w_img = img_roi.shape[:2]
             h_pat, w_pat = img_pat.shape[:2]
             if h_pat > h_img or w_pat > w_img:
                 return None
+
+            a_x = anchor[0] - ui_x0
+            a_y = anchor[1] - ui_y0
 
             x_off = 0
             y_off = 0
             search_img = img_roi
 
             if radius is not None:
-                x0 = max(0, int(anchor[0] - radius))
-                y0 = max(0, int(anchor[1] - radius))
-                x1 = min(w_img, int(anchor[0] + radius + w_pat))
-                y1 = min(h_img, int(anchor[1] + radius + h_pat))
+                x0 = max(0, int(a_x - radius))
+                y0 = max(0, int(a_y - radius))
+                x1 = min(w_img, int(a_x + radius + w_pat))
+                y1 = min(h_img, int(a_y + radius + h_pat))
                 if x1 - x0 >= w_pat and y1 - y0 >= h_pat:
                     search_img = img_roi[y0:y1, x0:x1]
                     x_off, y_off = x0, y0
@@ -1209,8 +1318,9 @@ class MonsterDetector:
             for idx in idxs:
                 y, x = divmod(int(idx), out_w)
                 score = float(result[y, x])
-                gx = x + x_off
-                gy = y + y_off
+                # 裁剪坐标 → 整帧坐标
+                gx = x + x_off + ui_x0
+                gy = y + y_off + ui_y0
                 dist = ((gx - anchor[0]) ** 2 + (gy - anchor[1]) ** 2) ** 0.5 / diag
                 cost = score + bias_weight * dist
                 # 默认选相似度最高（SQDIFF score 最小）的候选，不做距离偏置。
@@ -1226,9 +1336,8 @@ class MonsterDetector:
         try:
             img_roi_proc, img_title_proc = _prepare_title_match_images()
             th, tw = img_title_proc.shape[:2]
-            fh, fw = img_roi_proc.shape[:2]
 
-            center_anchor = (max(0, fw // 2 - tw // 2), max(0, fh // 2 - th // 2))
+            center_anchor = (max(0, full_w // 2 - tw // 2), max(0, full_h // 2 - th // 2))
 
             # Stable-lock optimization: when we already have a title lock and no
             # manual lock is active, skip the expensive full-frame candidate
@@ -1254,6 +1363,13 @@ class MonsterDetector:
                     max_candidates=max_candidates,
                     score_threshold=candidate_threshold,
                 )
+                # 裁剪坐标 → 整帧坐标
+                if ui_x0 or ui_y0:
+                    for cp in candidate_pool:
+                        cx, cy = cp["loc"]
+                        cp["loc"] = (cx + ui_x0, cy + ui_y0)
+                        bx, by, bw, bh = cp.get("box", (cx, cy, tw, th))
+                        cp["box"] = (bx + ui_x0, by + ui_y0, bw, bh)
                 self._update_title_candidates_snapshot(candidate_pool, (tw, th))
             # 始终记录称号最佳匹配相似度（右下角显示用）。
             # 当跳过全屏候选收集时，保留上一帧的相似度，避免显示闪烁。
@@ -1381,17 +1497,17 @@ class MonsterDetector:
             if not manual_locked:
                 filtered = []
                 rejected = []
-                ui_y_start = int(self.cfg.get("ui_coords", {}).get("ui_y_start", 0))
-                ui_y_end = int(self.cfg.get("ui_coords", {}).get("ui_y_end", 0))
+                ui_x0, ui_y0, ui_x1, ui_y1 = self._get_ui_rect()
                 for cand in candidates:
                     src = cand.get("src", "unknown")
                     center_dist_px = cand.get("center_dist_px", 0.0)
                     jump_px = cand.get("jump_px", 0.0)
-                    cy = cand["loc"][1]
+                    cx = cand["loc"][0] + tw // 2
+                    cy = cand["loc"][1] + th // 2
 
-                    # Y 范围过滤：只在 [ui_y_start, ui_y_end] 内识别
-                    if cy < ui_y_start or (ui_y_end > 0 and cy > ui_y_end):
-                        rejected.append((src, "out_of_y", round(cy, 1), round(cand["score"], 4)))
+                    # 区域过滤：只识别 ui_coords 框图内的候选
+                    if cx < ui_x0 or cx > ui_x1 or cy < ui_y0 or cy > ui_y1:
+                        rejected.append((src, "out_of_ui", (cx, cy), round(cand["score"], 4)))
                         continue
                     if src != "prev" and center_dist_px > center_accept_radius:
                         rejected.append((src, "far_from_center", round(center_dist_px, 1), round(cand["score"], 4)))
@@ -1485,6 +1601,12 @@ class MonsterDetector:
                 return (mm_cfg["x"], mm_cfg["y"], mm_cfg["width"], mm_cfg["height"])
             return None
 
+        # 自动检测降频缓存：游戏窗口位置固定，N 帧内复用上次结果。
+        ttl = max(0, int(mm_cfg.get("detect_cache_frames", 5)))
+        cache = getattr(self, "_minimap_detect_cache", None)
+        if cache is not None and ttl > 0 and self.frame_count - cache[0] <= ttl:
+            return cache[1]
+
         # Try auto-detection first (white border method)
         result = get_minimap_loc_size(self.img_frame)
         if result:
@@ -1494,12 +1616,52 @@ class MonsterDetector:
             # Keep a 1px inset from border, but reject degenerate auto-detects.
             x_i, y_i, w_i, h_i = (x + 1, y + 1, w_m - 2, h_m - 2)
             if w_i > 0 and h_i > 0:
-                return (x_i, y_i, w_i, h_i)
+                rect = (x_i, y_i, w_i, h_i)
+                self._minimap_detect_cache = (self.frame_count, rect)
+                return rect
 
         # Fallback to config
         if mm_cfg.get("width", 0) > 10 and mm_cfg.get("height", 0) > 10:
-            return (mm_cfg["x"], mm_cfg["y"], mm_cfg["width"], mm_cfg["height"])
+            rect = (mm_cfg["x"], mm_cfg["y"], mm_cfg["width"], mm_cfg["height"])
+            self._minimap_detect_cache = (self.frame_count, rect)
+            return rect
         return None
+
+    def _slow_mouse_pointer(self, factor: float = 0.5):
+        """选框模式：把 Windows 指针速度降到当前的 factor 倍（默认 50%）。"""
+        if os.name != 'nt':
+            return
+        try:
+            import ctypes
+            SPI_GETMOUSESPEED = 0x0070
+            SPI_SETMOUSESPEED = 0x0071
+            user32 = ctypes.windll.user32
+            cur = ctypes.c_int(0)
+            if not user32.SystemParametersInfoW(SPI_GETMOUSESPEED, 0, ctypes.byref(cur), 0):
+                return
+            if self._saved_mouse_speed is None:
+                self._saved_mouse_speed = cur.value
+            new_speed = max(1, min(20, int(round(cur.value * factor))))
+            user32.SystemParametersInfoW(SPI_SETMOUSESPEED, 0, ctypes.c_void_p(new_speed), 0)
+            logger.info(f"[Minimap] 指针速度 {cur.value} → {new_speed}（选框模式）")
+        except Exception as e:
+            logger.debug(f"[Minimap] 调整指针速度失败: {e}")
+
+    def _restore_mouse_pointer(self):
+        """退出选框模式：恢复进入前的指针速度。"""
+        if os.name != 'nt' or self._saved_mouse_speed is None:
+            return
+        try:
+            import ctypes
+            SPI_SETMOUSESPEED = 0x0071
+            ctypes.windll.user32.SystemParametersInfoW(
+                SPI_SETMOUSESPEED, 0, ctypes.c_void_p(self._saved_mouse_speed), 0
+            )
+            logger.info(f"[Minimap] 指针速度已恢复为 {self._saved_mouse_speed}")
+        except Exception as e:
+            logger.debug(f"[Minimap] 恢复指针速度失败: {e}")
+        finally:
+            self._saved_mouse_speed = None
 
     def toggle_minimap_select(self):
         """Toggle the drag-to-select minimap mode (for real-time calibration)."""
@@ -1507,6 +1669,10 @@ class MonsterDetector:
         self._mm_drag_start = None
         self._mm_drag_end = None
         self._mm_hover = None
+        if self._minimap_select_mode:
+            self._slow_mouse_pointer(0.5)   # 选框模式：指针速度降 50%
+        else:
+            self._restore_mouse_pointer()
         logger.info(f"[Minimap] Select mode {'ON' if self._minimap_select_mode else 'OFF'}")
         return self._minimap_select_mode
 
@@ -1535,10 +1701,10 @@ class MonsterDetector:
             w, h = x1 - x0, y1 - y0
             if w > 5 and h > 5:
                 self._manual_minimap_rect = (x0, y0, w, h)
-                logger.info(
+                logger.info_blue(
                     f"[Minimap] Selected rect: x={x0} y={y0} width={w} height={h}"
                 )
-                logger.info(
+                logger.info_blue(
                     f"[Minimap] → 写进 config:  x: {x0}, y: {y0}, width: {w}, height: {h}"
                 )
             self._mm_drag_start = None
@@ -1885,15 +2051,20 @@ class MonsterDetector:
         """Draw the player position marker on the debug frame."""
         if self.img_frame_debug is None:
             return
+        # 根据当前定位方式显示标签：外观(ap) 或 称号(title)
+        if getattr(self, "appearance_override", False):
+            label, color = "AP", (255, 0, 255)   # 紫色 = 外观定位
+        else:
+            label, color = "Title", (0, 0, 255)   # 红色 = 称号定位
         cv2.circle(
             self.img_frame_debug,
             self.loc_player, radius=5,
-            color=(0, 0, 255), thickness=-1
+            color=color, thickness=-1
         )
         cv2.putText(
-            self.img_frame_debug, "Player",
+            self.img_frame_debug, label,
             (self.loc_player[0] - 25, self.loc_player[1] - 20),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2
         )
 
     def _draw_appearance_debug(self):
@@ -2435,9 +2606,13 @@ class MonsterDetector:
                         cand_str = [(round(a), round(x), round(y)) for d, a, (x, y) in candidates[:5]]
                         logger.info(f"[Dot] picked=({cx},{cy}) prev={self.loc_player_minimap} cands={cand_str}")
 
-            # Global positioning (layer 3)
+            # Global positioning (layer 3) — 角色移动慢，按间隔降频（默认每 2 帧）
             if self.cfg["bot"].get("enable_route") and self.img_map is not None:
-                self.get_player_global_position()
+                gp_interval = max(1, int(
+                    self.cfg.get("minimap", {}).get("global_position_interval", 2)
+                ))
+                if self.frame_count % gp_interval == 0:
+                    self.get_player_global_position()
 
         # Route following
         route_action = "none"
@@ -2584,8 +2759,8 @@ class MonsterDetector:
                             self._stuck_last_move_time = now
                     self._stuck_last_pos = cur_pos
 
-                    if (not self.monsters
-                            and now - self._stuck_last_move_time >= float(scfg.get("timeout_seconds", 3.0))):
+                    # 有怪物时也检测：原地攻击打不到怪物同样会站着不动，需要脱困。
+                    if now - self._stuck_last_move_time >= float(scfg.get("timeout_seconds", 3.0)):
                         # 反方向：跟最后一次实际移动方向相反。
                         unstick_dir = "right" if self._last_walk_dir == "left" else "left"
                         self._unstick_until = now + float(scfg.get("unstick_seconds", 2.0))
@@ -2679,19 +2854,39 @@ class MonsterDetector:
         if self.is_show_debug:
             self._update_debug_overlay()        # Text first (bottom layer)
             self._draw_search_region(x0, y0, x1, y1)  # Search border
-            # 画两条红线标记识别范围 [ui_y_start, ui_y_end]，范围外不识别
-            ui_y_start = int(self.cfg.get("ui_coords", {}).get("ui_y_start", 0))
-            ui_y_end = int(self.cfg.get("ui_coords", {}).get("ui_y_end", 0))
-            if self.img_frame_debug is not None:
-                fw = self.img_frame_debug.shape[1]
-                if ui_y_start > 0:
-                    cv2.line(self.img_frame_debug, (0, ui_y_start), (fw, ui_y_start), (0, 0, 255), 2)
-                    cv2.putText(self.img_frame_debug, f"ui_y_start={ui_y_start}", (8, ui_y_start - 6),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-                if ui_y_end > 0:
-                    cv2.line(self.img_frame_debug, (0, ui_y_end), (fw, ui_y_end), (0, 0, 255), 2)
-                    cv2.putText(self.img_frame_debug, f"ui_y_end={ui_y_end}", (8, ui_y_end - 6),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+            # 画深黄色虚线框标记识别区域（ui_coords 百分比），框外不做角色识别
+            ui_x0, ui_y0, ui_x1, ui_y1 = self._get_ui_rect()
+            if self.img_frame_debug is not None and (ui_x0 > 0 or ui_y0 > 0
+                    or ui_x1 < self.img_frame_debug.shape[1]
+                    or ui_y1 < self.img_frame_debug.shape[0]):
+                color = (0, 200, 200)  # 深黄 (BGR)
+                dash_len, gap_len = 10, 6
+
+                def _dashed(p_from, p_to):
+                    (xa, ya), (xb, yb) = p_from, p_to
+                    if ya == yb:  # 水平线
+                        x = xa
+                        while x < xb:
+                            cv2.line(self.img_frame_debug, (int(x), int(ya)),
+                                     (int(min(x + dash_len, xb)), int(ya)), color, 2)
+                            x += dash_len + gap_len
+                    else:         # 竖直线
+                        y = ya
+                        while y < yb:
+                            cv2.line(self.img_frame_debug, (int(xa), int(y)),
+                                     (int(xa), int(min(y + dash_len, yb))), color, 2)
+                            y += dash_len + gap_len
+
+                _dashed((ui_x0, ui_y0), (ui_x1, ui_y0))  # 上
+                _dashed((ui_x0, ui_y1), (ui_x1, ui_y1))  # 下
+                _dashed((ui_x0, ui_y0), (ui_x0, ui_y1))  # 左
+                _dashed((ui_x1, ui_y0), (ui_x1, ui_y1))  # 右
+
+                ui_cfg = self.cfg.get("ui_coords", {})
+                label = (f"UI box: T{ui_cfg.get('top', 0)} R{ui_cfg.get('right', 0)} "
+                         f"L{ui_cfg.get('left', 0)} B{ui_cfg.get('bottom', 0)}")
+                cv2.putText(self.img_frame_debug, label, (ui_x0 + 4, max(14, ui_y0 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
             # Draw minimap rectangle (matches reference project)
             if self.img_minimap is not None:
                 draw_rectangle(
@@ -2940,6 +3135,7 @@ class MonsterDetector:
     def cleanup(self):
         """Clean up resources."""
         logger.info("[MonsterDetector] Cleaning up...")
+        self._restore_mouse_pointer()
         if self.health_monitor:
             self.health_monitor.stop()
         if self.capture:

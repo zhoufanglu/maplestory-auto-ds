@@ -84,6 +84,13 @@ class HealthMonitor:
             self.thread.join(timeout=1.0)
             logger.info("[HealthMonitor] Stopped")
  
+    def _auto_hp_mp_enabled(self) -> bool:
+        """bot.is_auto_hp_mp 总开关：false 时关闭所有自动回血/回蓝；未配置默认开。"""
+        bot_cfg = self.cfg.get("bot", {})
+        if "is_auto_hp_mp" in bot_cfg:
+            return bool(bot_cfg.get("is_auto_hp_mp"))
+        return True
+
     def toggle_hp(self):
         """Toggle HP auto-heal on/off (F2 hotkey)."""
         self.enable_hp = not self.enable_hp
@@ -439,8 +446,16 @@ class HealthMonitor:
 
                 potion_used_this_tick = False
 
+                # 总开关：bot.is_auto_hp_mp 为 false 时禁止一切自动喝药/回蓝，
+                # 并清掉强制回血标记（否则会一直占住攻击键）。
+                master_on = self._auto_hp_mp_enabled()
+                effective_hp = master_on and self.enable_hp
+                effective_mp = master_on and self.enable_mp
+                if not effective_hp:
+                    self.kb.is_need_force_heal = False
+
                 # --- Force heal (priority) ---
-                if self.enable_hp and hm_cfg.get("force_heal", False):
+                if effective_hp and hm_cfg.get("force_heal", False):
                     if self.hp_percent < hp_thres:
                         if not self.kb.is_need_force_heal:
                             logger.info(
@@ -450,7 +465,7 @@ class HealthMonitor:
                         self.kb.is_need_force_heal = True
                     else:
                         self.kb.is_need_force_heal = False
-                elif self.enable_hp:
+                elif effective_hp:
                     # --- Normal HP heal ---
                     if (self.hp_percent <= hp_thres
                             and not self._hp_potion_latched
@@ -464,7 +479,7 @@ class HealthMonitor:
                             potion_used_this_tick = True
 
                 # --- No-potion watchdog → return home ---
-                if self.enable_hp and hm_cfg.get("return_home_if_no_potion", False):
+                if effective_hp and hm_cfg.get("return_home_if_no_potion", False):
                     if self.hp_percent >= hp_thres:
                         self.t_hp_watch_dog = t_cur
                     else:
@@ -480,7 +495,7 @@ class HealthMonitor:
                             self.kb.is_terminated = True
 
                 # --- MP potion ---
-                if self.enable_mp and not potion_used_this_tick:
+                if effective_mp and not potion_used_this_tick:
                     if (self.mp_percent <= mp_thres
                             and not self._mp_potion_latched
                             and t_cur - self.t_last_mp > mp_cd):

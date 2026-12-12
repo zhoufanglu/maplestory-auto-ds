@@ -11,6 +11,8 @@
 bot:
   mode: "detect"          # "detect" = 仅检测并可视化, "hunt" = 路线挂机
   auto_buff: false        # 自动加 buff 开关 true=开 false=关
+  is_pickup: true         # 自动拾取开关 true=开 false=关（优先于 pickup.enable）
+  is_auto_hp_mp: true     # 自动回血/回蓝总开关 true=开 false=关（优先于 health_monitor.enable_hp/enable_mp）
   attack: "directional"   # "directional" (方向攻击) 或 "aoe_skill" (范围攻击)
   map: ""                 # 地图名称（可选）
   enable_route: false     # 是否启用路线跟随
@@ -201,4 +203,9 @@ health_monitor:
 # UI 坐标（血条/蓝条位置）
 # ---------------------------------------------------------------------------
 ui_coords:
-  ui_y_start: 610                  # 底部 UI 栏的 Y 起始坐标（血条区域从此处开始）
+  # 角色识别区域（相对画面宽高的百分比，深黄虚线框；框外不识别）
+  # 支持 "20%" / 0.2 / 20 三种写法；0 = 不限制
+  top: 0%
+  right: 0%
+  left: 0%
+  bottom: 0%

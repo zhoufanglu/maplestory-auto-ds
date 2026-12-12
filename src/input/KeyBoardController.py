@@ -291,7 +291,13 @@ class KeyBoardController:
         if self.cfg.get("bot", {}).get("mode", "detect") != "hunt":
             return
         pickup_cfg = self.cfg.get("pickup", {})
-        if not pickup_cfg.get("enable", True):
+        # bot.is_pickup 为总开关（true=开 false=关），未配置时回退 pickup.enable
+        bot_cfg = self.cfg.get("bot", {})
+        if "is_pickup" in bot_cfg:
+            pickup_enabled = bool(bot_cfg.get("is_pickup"))
+        else:
+            pickup_enabled = pickup_cfg.get("enable", True)
+        if not pickup_enabled:
             return
         moving = (
             self.cmd_left_right in ("left", "right")
