@@ -59,7 +59,7 @@ appearance:
   enable: true                    # 用角色外观(fashi.png)辅助定位，防称号丢失/冲突
   search_radius: 140              # 在上次角色位置附近搜索外观的半径(像素)
   center_fallback_radius: 260     # 无历史位置时围绕屏幕中心搜索
-  match_threshold: 0.85           # CCORR_NORMED 相关度阈值 0~1，>=0.85 用外观，<0.85 用称号
+  match_threshold: 0.90           # CCORR_NORMED 相关度阈值 0~1，>=0.85 用外观，<0.85 用称号
   hold_frames: 20                 # 外观短暂丢失(如攻击动画)时，沿用上次外观位置多少帧再回退称号
   gate_radius: 90                 # 称号位置与外观位置差超过此值，改用外观定位
   feet_offset: [0, -6]            # 外观模板底部中心 → 脚底偏移 [x, y]

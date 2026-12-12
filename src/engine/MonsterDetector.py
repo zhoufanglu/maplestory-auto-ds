@@ -1885,15 +1885,20 @@ class MonsterDetector:
         """Draw the player position marker on the debug frame."""
         if self.img_frame_debug is None:
             return
+        # 根据当前定位方式显示标签：外观(ap) 或 称号(title)
+        if getattr(self, "appearance_override", False):
+            label, color = "AP", (255, 0, 255)   # 紫色 = 外观定位
+        else:
+            label, color = "Title", (0, 0, 255)   # 红色 = 称号定位
         cv2.circle(
             self.img_frame_debug,
             self.loc_player, radius=5,
-            color=(0, 0, 255), thickness=-1
+            color=color, thickness=-1
         )
         cv2.putText(
-            self.img_frame_debug, "Player",
+            self.img_frame_debug, label,
             (self.loc_player[0] - 25, self.loc_player[1] - 20),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2
         )
 
     def _draw_appearance_debug(self):
@@ -2584,8 +2589,8 @@ class MonsterDetector:
                             self._stuck_last_move_time = now
                     self._stuck_last_pos = cur_pos
 
-                    if (not self.monsters
-                            and now - self._stuck_last_move_time >= float(scfg.get("timeout_seconds", 3.0))):
+                    # 有怪物时也检测：原地攻击打不到怪物同样会站着不动，需要脱困。
+                    if now - self._stuck_last_move_time >= float(scfg.get("timeout_seconds", 3.0)):
                         # 反方向：跟最后一次实际移动方向相反。
                         unstick_dir = "right" if self._last_walk_dir == "left" else "left"
                         self._unstick_until = now + float(scfg.get("unstick_seconds", 2.0))
